@@ -116,23 +116,24 @@ def _wait_for(receiver:eiscp.eISCP, matches, timeout=8.0):
                 return message
     return None
 
-def _send_and_wait(receiver:eiscp.eISCP, command, matches, timeout=30.0, attempts=1):
+def _send_and_wait(receiver:eiscp.eISCP, command, matches, timeout=60.0, attempts=1):
     """
     Sends a raw ISCP command and waits until the receiver confirms it reached the expected state.
     The receiver can take a long time to react (TuneIn is loaded from the internet), so be generous with `timeout`.
     Only raise `attempts` for commands that are safe to repeat: NLSI selects by index in whatever menu is
     showing, so a late duplicate would pick the wrong item.
 
-    :return: True if confirmed, False if all attempts failed
+    :return: the confirming message, or None if all attempts failed
     """
     for _ in range(attempts):
         while receiver.get(False): # Drop stale messages so they can't be mistaken for confirmation
             pass
         print(f"-> {command}")
         receiver.send(command)
-        if _wait_for(receiver, matches, timeout):
-            return True
-    return False
+        message = _wait_for(receiver, matches, timeout)
+        if message:
+            return message
+    return None
 
 @app.route('/onkyo/<string:zone>/tunein/<int:preset>', methods=['POST'])
 def set_tunein_preset(zone, preset):
@@ -149,22 +150,29 @@ def set_tunein_preset(zone, preset):
         return 'unknown zone', 400
 
     with eiscp.eISCP(receiver_address) as receiver:
-        # Check if the power is on, if not turn on the device
-        status = _get_power_status(receiver, zone=zone)
-        if status == 'standby':
-            # Turn device on and wait until it reports being on
-            receiver.command(zone + '.power=on')
-            _wait_for(receiver, lambda m: m.startswith('PWR') and m[3:] == '01', timeout=15)
+        # Check if the power is on, if not turn on the device. Querying, powering on, setting the volume
+        # and selecting the input can be repeated safely, so these steps are retried when unanswered.
+        power = _send_and_wait(receiver, "PWRQSTN", lambda m: m.startswith('PWR'), timeout=15, attempts=3)
+        if not power:
+            return 'receiver did not report its power status', 504
+        if power[3:] == '00': # standby
+            if not _send_and_wait(receiver, "PWR01", lambda m: m == 'PWR01', timeout=30, attempts=2):
+                return 'receiver did not power on', 504
 
-        receiver.command(f'{zone}.volume=80') # Sets a default volume
-        _ = receiver.raw("SLI2B") # Set to NET
+        # Sets a default volume
+        if not _send_and_wait(receiver, eiscp.core.command_to_iscp(f'{zone}.volume=80'),
+                              lambda m: m.startswith('MVL'), timeout=15, attempts=3):
+            return 'receiver did not accept the volume', 504
+        # Set to NET
+        if not _send_and_wait(receiver, "SLI2B", lambda m: m == 'SLI2B', timeout=15, attempts=3):
+            return 'receiver did not switch to NET', 504
 
         # Each step is only considered done when the receiver reports the menu we expect.
         # NLT = list title info: [3:5] service type, [6] layer info (1 = service top)
         # Set to Tunein (works from any menu, so it may be repeated)
         if not _send_and_wait(receiver, "NSV0E0",
                               lambda m: m.startswith('NLT') and m[3:5] == '0E' and m[6] == '1',
-                              timeout=20, attempts=2):
+                              timeout=45, attempts=2):
             return 'receiver did not open the TuneIn menu', 504
         # My presets (one layer deeper than the TuneIn top menu)
         if not _send_and_wait(receiver, "NLSI00001",
